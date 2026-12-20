@@ -19,11 +19,36 @@ Le projet couvre toute la chaîne de la donnée : streaming (WebSocket, Kafka), 
 
 ## Architecture
 
-![Architecture technique du projet](docs/architecture.jpeg)
+![Architecture technique du projet](docs/architectur.jpeg)
 
 Deux flux alimentent la plateforme. Le flux **temps réel** part du WebSocket Binance : un producteur Python, sur une VM Oracle Cloud, publie chaque message dans Kafka, que Databricks lit en micro-batch. Le flux **historique** charge les fichiers de data.binance.vision dans un volume. Les deux rejoignent la même table Silver, qui alimente les tables Gold, le modèle MLflow, les prédictions et le tableau de bord.
 
 Kafka sert de tampon entre la source et Databricks : le producteur écrit en continu, Databricks lit par micro-batch toutes les heures, sans perdre de message entre deux exécutions (rétention de 7 jours).
+
+## Infrastructure d'ingestion
+
+L'ingestion temps réel tourne sur une VM Oracle Cloud (VM.Standard.E5.Flex, Ubuntu 22.04 Minimal, 1 OCPU, 8 Go). Elle héberge deux composants, qui redémarrent seuls après une panne ou un redémarrage de la VM.
+
+| Composant | Rôle | Fichier |
+| --- | --- | --- |
+| Kafka (Docker, mode KRaft) | Tampon entre Binance et Databricks, rétention de 7 jours | [`infra/kafka/docker-compose.yml`](infra/kafka/docker-compose.yml) |
+| Producteur Python | Lit le WebSocket Binance et publie chaque message dans Kafka | [`infra/producer/producer.py`](infra/producer/producer.py) |
+| Service systemd | Fait tourner le producteur 24h/24 et le relance s'il s'arrête | [`infra/producer/crypto-producer.service`](infra/producer/crypto-producer.service) |
+
+Kafka expose deux points d'entrée :
+
+| Port | Utilisé par | Accès | Sécurité |
+| --- | --- | --- | --- |
+| 9092 | le producteur | VM uniquement (`127.0.0.1`) | aucune, car non joignable de l'extérieur |
+| 9093 | Databricks | internet | authentification SASL/PLAIN |
+
+Le mot de passe et l'IP publique sont lus dans un fichier `.env` sur la VM (modèle : [`infra/kafka/.env.example`](infra/kafka/.env.example)), jamais versionné. Côté Databricks, ils sont stockés dans les secrets.
+
+![VM Oracle Cloud](docs/vm_oracle.png)
+
+Au 20 décembre 2026, le conteneur Kafka tournait depuis 11 jours sans interruption, et le producteur depuis le 10 décembre. Chaque minute, il publie une bougie fermée pour chacune des 5 cryptos :
+
+![Kafka, service et logs du producteur](docs/producer_logs.png)
 
 ## Stack technique
 
@@ -145,13 +170,35 @@ crypto-volatility/
 ├── 04_gold_tables.py         agrégats horaires, indicateurs, features
 ├── 05_train_model.py         entraînement hebdomadaire, champion / challenger
 ├── 06_score.py               prédictions horaires
+├── infra/
+│   ├── kafka/
+│   │   ├── docker-compose.yml    Kafka KRaft, écoutes interne et externe
+│   │   └── .env.example          modèle du fichier de configuration
+│   └── producer/
+│       ├── producer.py           producteur Binance → Kafka
+│       ├── requirements.txt      dépendances Python
+│       └── crypto-producer.service   service systemd
+├── docs/                     schéma et captures d'écran
 └── README.md
 ```
 
 ## Reproduire le projet
 
-1. **VM :** créer une VM Ubuntu, installer Docker, lancer Kafka avec Docker Compose (écoute interne sur 9092, écoute externe authentifiée sur 9093) et créer le topic `crypto-klines`.
-2. **Producteur :** installer le script Python et le déclarer comme service systemd.
+1. **VM :** créer une VM Ubuntu et installer Docker. Copier `infra/kafka/`, créer `.env` à partir de `.env.example`, puis lancer `docker compose up -d` et créer le topic :
+
+   ```bash
+   docker exec -it kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
+     --create --topic crypto-klines --partitions 3 --replication-factor 1
+   ```
+
+2. **Producteur :** copier `infra/producer/` dans `~/producer`, puis :
+
+   ```bash
+   python3 -m venv venv && venv/bin/pip install -r requirements.txt
+   sudo cp crypto-producer.service /etc/systemd/system/
+   sudo systemctl daemon-reload && sudo systemctl enable --now crypto-producer
+   ```
+
 3. **Réseau :** ouvrir le port 9093 dans la Security List et dans iptables.
 4. **Databricks :** créer un scope de secrets `crypto` avec les clés `kafka-server` et `kafka-password`, puis cloner ce dépôt dans un Git folder.
 5. **Données :** exécuter `03_history_backfill` avec une plage de dates pour charger l'historique, puis `01`, `02` et `04`.
