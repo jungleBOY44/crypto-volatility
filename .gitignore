@@ -1,0 +1,4 @@
+# Secrets locaux : ne jamais versionner
+.env
+*.key
+*.pem
